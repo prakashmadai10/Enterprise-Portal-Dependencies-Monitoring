@@ -99,6 +99,8 @@ scan_stats = {"cache_hits": 0, "failed_reads": 0, "failed_lookups": 0}
 # (https://github.com/Esri/arcgis-python-api/issues/2164). It is a false alarm.
 from arcgis.gis import GIS
 from arcgis.features import FeatureLayerCollection
+# Under ArcGIS Pro's Python, importing arcgis rebinds "datetime" in this script to the module
+from datetime import datetime, timezone
 
 import warnings
 from urllib3.exceptions import InsecureRequestWarning
@@ -107,7 +109,8 @@ warnings.simplefilter("ignore", InsecureRequestWarning)
 step_start = time.perf_counter()
 portal_url = os.getenv("PORTAL_URL")
 if portal_url:
-    gis = GIS(portal_url, os.environ["PORTAL_USERNAME"], os.environ["PORTAL_PASSWORD"])
+    from create_enterprise_tables import connect
+    gis = connect()
 else:
     gis = GIS("home")
 log.info("Connected to %s", gis.url)
@@ -435,12 +438,24 @@ def get_item_page_url(item_id):
 
 def get_sharing_parts(sharing):
 
-    groups = tuple(sorted(g.title for g in sharing.shared_with["groups"]))
+    shared_with = sharing.shared_with
+    groups = []
+    for group in shared_with["groups"]:
+        try:
+            title = group.title
+        except Exception as exc:
+            # ArcGIS raises a plain Exception when a group cannot be hydrated.
+            if "group does not exist or is inaccessible" not in str(exc).lower():
+                raise
+            title = f"[Unavailable group: {group.groupid}]"
+            log.warning("Could not read sharing group %s; using its ID: %s",
+                        group.groupid, exc)
+        groups.append(title)
 
     # "level" is an enum; its value is PRIVATE, ORGANIZATION or EVERYONE
-    level = sharing.shared_with["level"].value.title()
+    level = shared_with["level"].value.title()
 
-    return level, groups
+    return level, tuple(sorted(groups))
 
 # The short label the Dashboard filter and lists show, built from the two facts.
 
@@ -814,7 +829,81 @@ def get_indirect_impact_rows():
 
 
 # ---------------------------------------------------------------------------
-# Part IV: Get all items and build the dependencies dictionary
+# Part IV: Prepare the hosted tables before scanning
+# ---------------------------------------------------------------------------
+
+step_start = time.perf_counter()
+# The tables live in one hosted item (see create_enterprise_tables.py for the data model).
+# If DASHBOARD_TABLES_ID is empty, create the tables before scanning and save the
+# new ID to .env so later runs reuse them. An invalid configured ID stops the run.
+dashboard_tables_item = None
+if dashboard_tables_id:
+    # An ID that is filled in is never replaced: if the item cannot be read (network problem,
+    # or it was deleted), stop instead of silently creating a second set of tables
+    dashboard_tables_item = gis.content.get(dashboard_tables_id)
+    if dashboard_tables_item is None:
+        raise SystemExit(f"DASHBOARD_TABLES_ID {dashboard_tables_id} was not found in this portal. "
+                         "Fix the ID, or clear it in .env to create new tables.")
+
+if dashboard_tables_item is None:
+    from create_enterprise_tables import create_tables, save_env_value
+
+    log.warning("Dashboard tables not found; creating them now")
+    dashboard_tables_item = create_tables(gis)
+    dashboard_tables_id = dashboard_tables_item.id
+    log.info("Created tables item %s", dashboard_tables_id)
+
+    # run_all.py sets PORTAL_SUFFIX (for example _DISPATCH) so a second portal saves its own key
+    tables_key = "DASHBOARD_TABLES_ID" + os.getenv("PORTAL_SUFFIX", "")
+    if save_env_value(tables_key, dashboard_tables_id):
+        log.info("Saved %s to .env", tables_key)
+
+# Tables, names and fields added in later versions are created on an existing item
+from create_enterprise_tables import (BROKEN_FIELDS, CHANGE_FIELDS, DEPENDENCIES_FIELDS, EDGE_FIELDS,
+                                      IMPACT_FIELDS, MONITORING_FIELDS, RUN_FIELDS,
+                                      drop_fields, ensure_fields, ensure_indexes, ensure_table_names,
+                                      ensure_tables, share_with_org)
+dashboard_tables_item = ensure_tables(dashboard_tables_item)
+try:
+    renamed = ensure_table_names(dashboard_tables_item)
+    if renamed:
+        log.info("Renamed tables: %s", renamed)
+        dashboard_tables_item = gis.content.get(dashboard_tables_id)
+except Exception as e:
+    log.warning("Could not rename the tables (they keep their old names): %s", e)
+
+tables_by_id = {t.properties.id: t for t in dashboard_tables_item.tables}
+monitoring_table = tables_by_id[0]
+dependencies_table = tables_by_id[1]
+broken_table = tables_by_id[2]
+edges_table = tables_by_id[4]
+run_history_table = tables_by_id[6]
+changes_table = tables_by_id[7]
+impact_table = tables_by_id[8]
+
+for table, fields, label in ((monitoring_table, MONITORING_FIELDS, "items"),
+                             (dependencies_table, DEPENDENCIES_FIELDS, "dependencies"),
+                             (broken_table, BROKEN_FIELDS, "broken references"),
+                             (edges_table, EDGE_FIELDS, "item edges"),
+                             (run_history_table, RUN_FIELDS, "run history"),
+                             (changes_table, CHANGE_FIELDS, "changes"),
+                             (impact_table, IMPACT_FIELDS, "indirect impact")):
+    added_fields = ensure_fields(table, fields)
+    if added_fields:
+        log.info("Added missing fields to the %s table: %s", label, added_fields)
+
+# Fields removed from the schema in later versions are dropped from existing tables
+for table, names, label in ((monitoring_table, ["sharing_conflict", "item_url"], "items"),
+                            (dependencies_table, ["dependent_item_url"], "dependencies"),
+                            (broken_table, ["reason"], "broken references")):
+    dropped_fields = drop_fields(table, names)
+    if dropped_fields:
+        log.info("Removed fields no longer used from the %s table: %s", label, dropped_fields)
+
+log_step("Preparing hosted tables", step_start)
+
+# ---------------------------------------------------------------------------
+# Part V: Get all items and build the dependencies dictionary
 # ---------------------------------------------------------------------------
 
 # Get every item the signed-in account can see. Check that the login points at the
@@ -876,7 +965,7 @@ dependencies_dict = get_dependencies_dict()
 log_step("Adding upstream dependencies", step_start)
 
 # ---------------------------------------------------------------------------
-# Part V: Assemble the rows to write
+# Part VI: Assemble the rows to write
 # ---------------------------------------------------------------------------
 
 # Go through the items once more. For each one, look up its dependencies as Item
@@ -919,74 +1008,8 @@ log.info("Item edges: %d (%d external or missing); broken references found: %d",
 log_step("Checking references", step_start)
 
 # ---------------------------------------------------------------------------
-# Part VI: Find the tables and write the rows
+# Part VII: Write the rows to the prepared tables
 # ---------------------------------------------------------------------------
-
-# The tables live in one hosted item (see create_enterprise_tables.py for the data model).
-# If DASHBOARD_TABLES_ID is empty, or the item no longer exists, the tables are created here
-# and the new ID is saved to .env so later runs reuse them.
-dashboard_tables_item = None
-if dashboard_tables_id:
-    try:
-        dashboard_tables_item = gis.content.get(dashboard_tables_id)
-    except Exception:
-        dashboard_tables_item = None
-
-if dashboard_tables_item is None:
-    from create_enterprise_tables import create_tables
-    from dotenv import find_dotenv, set_key
-
-    log.warning("Dashboard tables not found; creating them now")
-    dashboard_tables_item = create_tables(gis)
-    dashboard_tables_id = dashboard_tables_item.id
-    log.info("Created tables item %s", dashboard_tables_id)
-
-    env_path = find_dotenv(usecwd=True)
-    if env_path:
-        set_key(env_path, "DASHBOARD_TABLES_ID", dashboard_tables_id)
-        log.info("Saved DASHBOARD_TABLES_ID to .env")
-
-# Tables, names and fields added in later versions are created on an existing item
-from create_enterprise_tables import (BROKEN_FIELDS, CHANGE_FIELDS, DEPENDENCIES_FIELDS, EDGE_FIELDS,
-                                      IMPACT_FIELDS, MONITORING_FIELDS, RUN_FIELDS,
-                                      drop_fields, ensure_fields, ensure_indexes, ensure_table_names,
-                                      ensure_tables, share_with_org)
-dashboard_tables_item = ensure_tables(dashboard_tables_item)
-try:
-    renamed = ensure_table_names(dashboard_tables_item)
-    if renamed:
-        log.info("Renamed tables: %s", renamed)
-        dashboard_tables_item = gis.content.get(dashboard_tables_id)
-except Exception as e:
-    log.warning("Could not rename the tables (they keep their old names): %s", e)
-
-tables_by_id = {t.properties.id: t for t in dashboard_tables_item.tables}
-monitoring_table = tables_by_id[0]
-dependencies_table = tables_by_id[1]
-broken_table = tables_by_id[2]
-edges_table = tables_by_id[4]
-run_history_table = tables_by_id[6]
-changes_table = tables_by_id[7]
-impact_table = tables_by_id[8]
-
-for table, fields, label in ((monitoring_table, MONITORING_FIELDS, "items"),
-                             (dependencies_table, DEPENDENCIES_FIELDS, "dependencies"),
-                             (broken_table, BROKEN_FIELDS, "broken references"),
-                             (edges_table, EDGE_FIELDS, "item edges"),
-                             (run_history_table, RUN_FIELDS, "run history"),
-                             (changes_table, CHANGE_FIELDS, "changes"),
-                             (impact_table, IMPACT_FIELDS, "indirect impact")):
-    added_fields = ensure_fields(table, fields)
-    if added_fields:
-        log.info("Added missing fields to the %s table: %s", label, added_fields)
-
-# Fields removed from the schema in later versions are dropped from existing tables
-for table, names, label in ((monitoring_table, ["sharing_conflict", "item_url"], "items"),
-                            (dependencies_table, ["dependent_item_url"], "dependencies"),
-                            (broken_table, ["reason"], "broken references")):
-    dropped_fields = drop_fields(table, names)
-    if dropped_fields:
-        log.info("Removed fields no longer used from the %s table: %s", label, dropped_fields)
 
 # Bring a table in line with the new rows without ever emptying it: rows whose key already
 # exists are updated, new keys are added, and only then are the keys that are gone deleted
